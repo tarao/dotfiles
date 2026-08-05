@@ -138,71 +138,112 @@
               ;; Use default action
               (helm-ghq-wt:default-action dir)))))
 
-  ;; git-wt worktree selection integration
+;; git-wt worktree selection integration
 
-  (defvar helm-ghq-wt:after-select-hook nil
-    "Hook run after selecting a worktree via helm-ghq.
+(defvar helm-ghq-wt:after-select-hook nil
+  "Hook run after selecting a worktree via helm-ghq.
 Functions receive two arguments: PARENT-DIR and SELECTED-DIR.")
 
-  (defun helm-ghq-wt:parse-worktree-line (line)
-    "Parse a worktree line and return (display . path) cons cell."
-    (when (string-match "^\\*?[[:space:]]*\\([^[:space:]]+\\)[[:space:]]+\\([^[:space:]]+\\)" line)
-      (let ((path (match-string 1 line))
-            (branch (match-string 2 line)))
-        (cons (concat branch
-                      (propertize " " 'display '(space :align-to 60))
-                      "  "
-                      (propertize path 'face 'font-lock-comment-face))
-              path))))
+(defun helm-ghq-wt:gitroot (dir)
+  "Return the root directory of the repository DIR belongs to."
+  (let* ((default-directory dir)
+         (output (shell-command-to-string
+                  "git rev-parse --show-toplevel 2>/dev/null"))
+         (root (car (split-string output "[\r\n]+" t))))
+    (directory-file-name (expand-file-name (or root dir)))))
 
-  (defun helm-ghq-wt:action-wrapper (parent-dir original-action)
-    "Return an action function that runs hooks before calling ORIGINAL-ACTION.
+(defun helm-ghq-wt:basedir (gitroot)
+  "Return the directory where git-wt puts the worktrees of GITROOT."
+  (let* ((default-directory gitroot)
+         (output (shell-command-to-string
+                  "git config --get wt.basedir 2>/dev/null"))
+         (basedir (or (car (split-string output "[\r\n]+" t))
+                      "../{gitroot}-wt")))
+    (file-name-as-directory
+     (expand-file-name
+      (replace-regexp-in-string (regexp-quote "{gitroot}")
+                                (file-name-nondirectory gitroot)
+                                basedir t t)
+      gitroot))))
+
+(defun helm-ghq-wt:worktree-name (path gitroot basedir)
+  "Return a short name of the worktree at PATH."
+  (cond
+   ;; The main worktree: it is the repository itself
+   ((string= (directory-file-name path) gitroot)
+    (file-name-nondirectory gitroot))
+   ;; Made by git-wt: the name under the base directory is enough
+   ((string-prefix-p basedir path)
+    (substring path (length basedir)))
+   ;; Not made by git-wt: nothing but the path tells where it is
+   (t (abbreviate-file-name path))))
+
+(defun helm-ghq-wt:parse-worktree-line (line gitroot basedir)
+  "Parse a worktree line and return (display . path) cons cell."
+  (when (string-match "^\\*?[[:space:]]*\\([^[:space:]]+\\)[[:space:]]+\\([^[:space:]]+\\)" line)
+    (let* ((path (match-string 1 line))
+           (branch (match-string 2 line))
+           (name (helm-ghq-wt:worktree-name path gitroot basedir)))
+      (cons (concat branch
+                    (propertize " " 'display '(space :align-to 60))
+                    "  "
+                    (propertize name 'face 'font-lock-comment-face))
+            path))))
+
+(defun helm-ghq-wt:action-wrapper (parent-dir original-action)
+  "Return an action function that runs hooks before calling ORIGINAL-ACTION.
 PARENT-DIR is the repository root containing worktrees."
-    (lambda (selected-dir)
-      (run-hook-with-args 'helm-ghq-wt:after-select-hook parent-dir selected-dir)
-      (funcall original-action selected-dir)))
+  (lambda (selected-dir)
+    (run-hook-with-args 'helm-ghq-wt:after-select-hook parent-dir selected-dir)
+    (funcall original-action selected-dir)))
 
-  (defun helm-ghq-wt:get-worktrees (dir)
-    "Get list of worktrees for DIR as helm candidates."
-    (let* ((default-directory dir)
-           (output (shell-command-to-string "git-wt 2>/dev/null"))
-           (lines (split-string output "[\r\n]+" t)))
-      ;; Remove header line
-      (when (> (length lines) 1)
-        (setq lines (cdr lines)))
-      ;; Parse each line
-      (delq nil (mapcar #'helm-ghq-wt:parse-worktree-line lines))))
+(defun helm-ghq-wt:get-worktrees (dir)
+  "Get list of worktrees for DIR as helm candidates."
+  (let* ((default-directory dir)
+         (output (shell-command-to-string "git-wt 2>/dev/null"))
+         (lines (split-string output "[\r\n]+" t))
+         (gitroot (helm-ghq-wt:gitroot dir))
+         (basedir (helm-ghq-wt:basedir gitroot)))
+    ;; Remove header line
+    (when (> (length lines) 1)
+      (setq lines (cdr lines)))
+    ;; Parse each line
+    (delq nil (mapcar (lambda (line)
+                        (helm-ghq-wt:parse-worktree-line line gitroot basedir))
+                      lines))))
 
-  (defun helm-ghq-wt:should-show-worktrees-p (dir)
-    "Return t if DIR has multiple worktrees and git-wt is available."
-    (and (executable-find "git-wt")
-         (let* ((default-directory dir)
-                (output (shell-command-to-string "git-wt 2>/dev/null"))
-                (lines (split-string output "[\r\n]+" t)))
-           ;; Need at least 3 lines: header + 2 worktrees
-           (>= (length lines) 3))))
+(defun helm-ghq-wt:should-show-worktrees-p (dir)
+  "Return t if DIR has multiple worktrees and git-wt is available."
+  (and (executable-find "git-wt")
+       (let* ((default-directory dir)
+              (output (shell-command-to-string "git-wt 2>/dev/null"))
+              (lines (split-string output "[\r\n]+" t)))
+         ;; Need at least 3 lines: header + 2 worktrees
+         (>= (length lines) 3))))
 
-  (defun helm-ghq-wt:select-worktree (dir action)
-    "Show worktree selection for DIR and call ACTION with selected path."
-    (let ((candidates (helm-ghq-wt:get-worktrees dir)))
-      (if (null candidates)
-          ;; No worktrees, use default action
-          (funcall action dir)
-        ;; Show worktree selection
-        (helm :sources
-              (helm-build-sync-source "Worktrees"
-                :candidates candidates
-                :action action)
-              :buffer "*helm ghq worktrees*"))))
+(defun helm-ghq-wt:select-worktree (dir action)
+  "Show worktree selection for DIR and call ACTION with selected path."
+  (let ((candidates (helm-ghq-wt:get-worktrees dir)))
+    (if (null candidates)
+        ;; No worktrees, use default action
+        (funcall action dir)
+      ;; Show worktree selection
+      ;; Not `helm-build-sync-source', which is a macro and thus has to be
+      ;; known when this file is byte-compiled, i.e. before helm is loaded
+      (helm :sources
+            (helm-make-source "Worktrees" 'helm-source-sync
+              :candidates candidates
+              :action action)
+            :buffer "*helm ghq worktrees*"))))
 
-  (defun helm-ghq-wt:default-action (dir)
-    "Default action: open helm-git-files or helm-find-files in DIR."
-    (require 'helm-git-files)
-    (require 'helm-files)
-    (let ((default-directory dir))
-      (if (helm-git-files:git-p)
-          (helm-git-files)
-        (helm-find-files-1 dir)))))
+(defun helm-ghq-wt:default-action (dir)
+  "Default action: open helm-git-files or helm-find-files in DIR."
+  (require 'helm-git-files)
+  (require 'helm-files)
+  (let ((default-directory dir))
+    (if (helm-git-files:git-p)
+        (helm-git-files)
+      (helm-find-files-1 dir))))
 
 (bundle helm-descbinds
   (helm-descbinds-mode))

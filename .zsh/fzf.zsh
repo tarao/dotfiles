@@ -119,8 +119,31 @@
                 }
             }')
     }
+    function _fzf_ghq_worktree_basedir () {
+        # Where git-wt puts the worktrees of the repository at $1
+        local gitroot="$1"
+        local basedir=$(cd "$gitroot" && git config --get wt.basedir)
+        [[ -z "$basedir" ]] && basedir='../{gitroot}-wt'
+        basedir="${basedir//\{gitroot\}/${gitroot:t}}"
+        [[ "$basedir" = /* ]] || basedir="$gitroot/$basedir"
+        print -r -- "${basedir:a}"
+    }
+    function _fzf_ghq_worktree_name () {
+        local gitroot="$1" basedir="$2" dir="$3"
+
+        # The main worktree: it is the repository itself
+        [[ "$dir" = "$gitroot" ]] && { print -r -- "${gitroot:t}"; return }
+
+        # Made by git-wt: the name under the base directory is enough
+        [[ "$dir" = "$basedir"/* ]] && { print -r -- "${dir#$basedir/}"; return }
+
+        # Not made by git-wt: nothing but the path tells where it is
+        print -rD -- "$dir"
+    }
     function _fzf_ghq_worktree_format () {
-        # BRANCH\tPATH -> "BRANCH  PATH" (aligned in two columns)
+        # BRANCH\tPATH -> "BRANCH  NAME"\tBRANCH\tPATH
+        # The first field is what is shown, the rest is what fzf gives back
+        local repo_path="$1"
         local -a branches dirs
         local branch dir
         while IFS=$'\t' read -r branch dir; do
@@ -128,6 +151,10 @@
             dirs=($dirs "$dir")
         done
         (( $#branches < 1 )) && return
+
+        local gitroot=$(cd "$repo_path" && git rev-parse --show-toplevel 2>/dev/null)
+        [[ -z "$gitroot" ]] && gitroot="${repo_path:a}"
+        local basedir=$(_fzf_ghq_worktree_basedir "$gitroot")
 
         local cols="${COLUMNS:-$(tput cols 2>/dev/null)}"
         (( cols < 20 )) && cols=80
@@ -144,23 +171,28 @@
         # and 1 for the scrollbar
         local dir_width=$(( cols - branch_width - 5 ))
 
-        local i pad tail_width
+        local i pad rest
         for i in {1..$#branches}; do
             branch="$branches[$i]"
-            dir="$(print -nD "$dirs[$i]")"
+            dir=$(_fzf_ghq_worktree_name "$gitroot" "$basedir" "$dirs[$i]")
             (( $#dir > dir_width )) && {
-                # Too long: omit the left side
-                tail_width=$(( dir_width - 3 ))
-                dir="...${dir[-$tail_width,-1]}"
+                rest=$(( dir_width - 3 ))
+                if [[ "$dir" = [/~]* ]]; then
+                    # A path: its tail is what tells the worktrees apart
+                    dir="...${dir[-$rest,-1]}"
+                else
+                    dir="${dir[1,$rest]}..."
+                fi
             }
             pad=$(( branch_width - $#branch + 2 ))
             (( pad < 1 )) && pad=1
             pad=$(printf ' '%.0s {1..$pad})
-            print -r -- "${branch}${pad}"$'\e[1;30m'"${dir}"$'\e[m'
+            printf '%s\t%s\t%s\n' \
+                "${branch}${pad}"$'\e[1;30m'"${dir}"$'\e[m' \
+                "$branch" "$dirs[$i]"
         done
     }
     function _fzf_ghq_worktree_handle () {
-        setopt localoptions extendedglob
         local repo_path="$1"
         local line
         line=$(tail -1)
@@ -168,10 +200,11 @@
         # Empty selection means user cancelled
         [[ -z "$line" ]] && return 1
 
-        # Drop color escapes, then split "BRANCH  PATH" (neither has a space)
-        line="${line//$'\e'\[[0-9;]#m/}"
-        local branch="${line%% *}"
-        local dir="${line##* }"
+        # fzf gives the line back as it was fed, hidden fields and all
+        local -a item
+        item=("${(@ps:\t:)line}")
+        (( $#item == 3 )) || return 1
+        local branch="$item[2]" dir="$item[3]"
 
         # Generate git-wt command
         [[ "$branch" != '['*']' ]] && {
@@ -181,20 +214,8 @@
 
         # `git wt [detached]` makes no sense (it would rather create a branch
         # named so); just go to the directory instead, which is all that
-        # switching to an existing worktree does anyway.  The displayed path
-        # may be shortened, so look up the real one by its tail.
-        dir="${dir#...}"
-        local wt wt_branch wt_dir
-        for wt in ${(f)"$(_fzf_ghq_worktree_list "$repo_path")"}; do
-            wt_branch="${wt%%$'\t'*}"
-            wt_dir="${wt#*$'\t'}"
-            [[ "$wt_branch" = "$branch" && "$(print -nD "$wt_dir")" = *"$dir" ]] && {
-                echo "cd ${(q)wt_dir}"
-                return
-            }
-        done
-
-        return 1
+        # switching to an existing worktree does anyway
+        echo "cd ${(q)dir}"
     }
     function _fzf_ghq_worktree_select () {
         local repo_path="$1"
@@ -212,8 +233,10 @@
 
         # Show worktree selection with branch names and directories
         local cmd
-        cmd=$(_fzf_ghq_worktree_list "$repo_path" | _fzf_ghq_worktree_format | \
-            fzf +s --ansi --prompt="Worktree> " --height=40% | \
+        cmd=$(_fzf_ghq_worktree_list "$repo_path" | \
+            _fzf_ghq_worktree_format "$repo_path" | \
+            fzf +s --ansi --delimiter=$'\t' --with-nth=1 \
+                --prompt="Worktree> " --height=40% | \
             _fzf_ghq_worktree_handle "$repo_path")
 
         [[ -z "$cmd" ]] && return 1
