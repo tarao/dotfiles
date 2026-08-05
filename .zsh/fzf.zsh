@@ -112,25 +112,89 @@
                 # Skip * marker if present
                 if ($1 == "*") {
                     # * PATH BRANCH HEAD
-                    printf "%s\t%s\t%s\n", $3, $2, $4
+                    printf "%s\t%s\n", $3, $2
                 } else {
                     # PATH BRANCH HEAD
-                    printf "%s\t%s\t%s\n", $2, $1, $3
+                    printf "%s\t%s\n", $2, $1
                 }
             }')
     }
+    function _fzf_ghq_worktree_format () {
+        # BRANCH\tPATH -> "BRANCH  PATH" (aligned in two columns)
+        local -a branches dirs
+        local branch dir
+        while IFS=$'\t' read -r branch dir; do
+            branches=($branches "$branch")
+            dirs=($dirs "$dir")
+        done
+        (( $#branches < 1 )) && return
+
+        local cols="${COLUMNS:-$(tput cols 2>/dev/null)}"
+        (( cols < 20 )) && cols=80
+
+        # Branch column is as wide as the longest branch, but never eats up
+        # more than a third of the screen
+        local branch_width=0 max_branch_width=$(( cols / 3 ))
+        for branch in "$branches[@]"; do
+            (( branch_width < $#branch )) && branch_width=$#branch
+        done
+        (( branch_width > max_branch_width )) && branch_width=$max_branch_width
+
+        # 2 columns for the fzf pointer, 2 for the gap between the columns
+        # and 1 for the scrollbar
+        local dir_width=$(( cols - branch_width - 5 ))
+
+        local i pad tail_width
+        for i in {1..$#branches}; do
+            branch="$branches[$i]"
+            dir="$(print -nD "$dirs[$i]")"
+            (( $#dir > dir_width )) && {
+                # Too long: omit the left side
+                tail_width=$(( dir_width - 3 ))
+                dir="...${dir[-$tail_width,-1]}"
+            }
+            pad=$(( branch_width - $#branch + 2 ))
+            (( pad < 1 )) && pad=1
+            pad=$(printf ' '%.0s {1..$pad})
+            print -r -- "${branch}${pad}"$'\e[1;30m'"${dir}"$'\e[m'
+        done
+    }
     function _fzf_ghq_worktree_handle () {
+        setopt localoptions extendedglob
+        local repo_path="$1"
         local line
         line=$(tail -1)
 
         # Empty selection means user cancelled
         [[ -z "$line" ]] && return 1
 
-        # Extract branch name (first field before tab)
-        local branch="${line%%$'\t'*}"
+        # Drop color escapes, then split "BRANCH  PATH" (neither has a space)
+        line="${line//$'\e'\[[0-9;]#m/}"
+        local branch="${line%% *}"
+        local dir="${line##* }"
 
         # Generate git-wt command
-        echo "git wt \"$branch\""
+        [[ "$branch" != '['*']' ]] && {
+            echo "cd ${(q)repo_path} && git wt ${(q)branch}"
+            return
+        }
+
+        # `git wt [detached]` makes no sense (it would rather create a branch
+        # named so); just go to the directory instead, which is all that
+        # switching to an existing worktree does anyway.  The displayed path
+        # may be shortened, so look up the real one by its tail.
+        dir="${dir#...}"
+        local wt wt_branch wt_dir
+        for wt in ${(f)"$(_fzf_ghq_worktree_list "$repo_path")"}; do
+            wt_branch="${wt%%$'\t'*}"
+            wt_dir="${wt#*$'\t'}"
+            [[ "$wt_branch" = "$branch" && "$(print -nD "$wt_dir")" = *"$dir" ]] && {
+                echo "cd ${(q)wt_dir}"
+                return
+            }
+        done
+
+        return 1
     }
     function _fzf_ghq_worktree_select () {
         local repo_path="$1"
@@ -146,16 +210,15 @@
         local line_count=$(wc -l <<< "$wt_output")
         [[ $line_count -lt 3 ]] && return 1
 
-        # Show worktree selection with branch names only
+        # Show worktree selection with branch names and directories
         local cmd
-        cmd=$(_fzf_ghq_worktree_list "$repo_path" | \
-            fzf +s --ansi --delimiter=$'\t' --with-nth=1 \
-                --prompt="Worktree> " --height=40% | \
-            _fzf_ghq_worktree_handle)
+        cmd=$(_fzf_ghq_worktree_list "$repo_path" | _fzf_ghq_worktree_format | \
+            fzf +s --ansi --prompt="Worktree> " --height=40% | \
+            _fzf_ghq_worktree_handle "$repo_path")
 
         [[ -z "$cmd" ]] && return 1
 
-        echo "cd \"$repo_path\" && $cmd"
+        echo "$cmd"
     }
     function fzf-ghq-widget () {
         local -a repository=($(ghq list -p 2>/dev/null | _fzf_ghq_filter | fzf +s --ansi --with-nth=3.. -q "${BUFFER//$/\\$}"))
