@@ -19,7 +19,7 @@ set foldlevelstart=99
 set viminfo='50,<50,s10,h,n~/.vim/info
 set encoding=utf-8
 set ambiwidth=double
-set fileencodings=ucs-bom,euc-jp,sjis,cp932,utf-8
+set fileencodings=ucs-bom,utf-8,euc-jp,sjis,cp932
 
 if $TERM == 'xterm-256color' || $TERM == 'tmux-256color'
     set t_Co=256
