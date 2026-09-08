@@ -35,6 +35,8 @@ sudo_path=({/usr/local,/usr,/}/sbin(N-/))
 whence sccache >/dev/null && {
    export RUSTC_WRAPPER=sccache
 }
+# デバッグ情報がビルド成果物の 9 割を占めるため行番号だけに絞る
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
 # python
 function venv_activate() {
