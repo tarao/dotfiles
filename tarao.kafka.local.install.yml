@@ -13,6 +13,7 @@ bin:
     ccstatusline-git-branch: ccstatusline-git-branch
     ccstatusline-git-repo: ccstatusline-git-repo
     ccstatusline-context-bar: ccstatusline-context-bar
+    md-preview: md-preview
 .config/ccstatusline:
   <src>/.config/ccstatusline:
     settings.json: settings.json

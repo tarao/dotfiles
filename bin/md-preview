@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Preview local Markdown as GitHub renders it, with repo-aware links.
+
+- GFM: rendered by GitHub's own /markdown API (mode=gfm)
+- math: the API emits <math-renderer> like github.com does; MathJax typesets it client-side
+- #NNN: autolinked via the repo context (needs a token for private repos)
+- relative links to code: rewritten to https://github.com/<slug>/blob/<ref>/<path>
+- relative links to .md: kept local so you can navigate inside the preview
+"""
+
+import argparse
+import json
+import html as html_mod
+import mimetypes
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+API_URL = "https://api.github.com/markdown"
+CSS_URL = "https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown.css"
+HL_URL = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0"
+MATHJAX_URL = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js"
+
+INLINE_LINK = re.compile(r"(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*<?([^)<>\s]+)>?((?:\s+[\"'(][^)]*)?)\)")
+REF_DEF = re.compile(r"^(\s{0,3}\[[^\]]+\]:\s*)<?([^\s<>]+)>?(.*)$", re.MULTILINE)
+FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\2[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(?:.|\n)*?(?<!`)\1(?!`)")
+FRONTMATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*\r?\n", re.DOTALL)
+
+
+def git(args, cwd):
+    return subprocess.run(
+        ["git"] + args, cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def repo_slug(cwd):
+    url = git(["remote", "get-url", "origin"], cwd)
+    m = re.search(r"(?:[:/])([^/:]+/[^/:]+?)(?:\.git)?/?$", url)
+    if not m:
+        sys.exit(f"cannot derive owner/repo from origin: {url}")
+    return m.group(1)
+
+
+def gh_token():
+    try:
+        return subprocess.run(
+            ["gh", "auth", "token"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def mask_code(text):
+    """Replace code spans/blocks with placeholders so links inside are left alone."""
+    saved = []
+
+    def stash(m):
+        saved.append(m.group(0))
+        return f"\x00{len(saved) - 1}\x00"
+
+    return INLINE_CODE.sub(stash, FENCE.sub(stash, text)), saved
+
+
+def unmask_code(text, saved):
+    return re.sub(r"\x00(\d+)\x00", lambda m: saved[int(m.group(1))], text)
+
+
+class Rewriter:
+    def __init__(self, repo_root, slug, ref):
+        self.repo_root = repo_root
+        self.slug = slug
+        self.ref = ref
+        self.missing = set()
+
+    def rewrite(self, text, doc_dir):
+        text, saved = mask_code(text)
+        text = INLINE_LINK.sub(
+            lambda m: "{}[{}]({}{})".format(
+                m.group(1), m.group(2), self.target(m.group(3), doc_dir, m.group(1) == "!"), m.group(4)
+            ),
+            text,
+        )
+        text = REF_DEF.sub(
+            lambda m: "{}{}{}".format(m.group(1), self.target(m.group(2), doc_dir, False), m.group(3)),
+            text,
+        )
+        return unmask_code(text, saved)
+
+    def target(self, target, doc_dir, is_image):
+        if not target or target.startswith(("#", "//")) or re.match(r"^[a-zA-Z][\w+.-]*:", target):
+            return target
+        path, sep, frag = target.partition("#")
+        frag = sep + frag
+        if not path:
+            return target
+        path = urllib.parse.unquote(path)
+        rel = posixpath.normpath(posixpath.join(doc_dir, path)) if not path.startswith("/") else path.lstrip("/")
+        if rel.startswith(".."):
+            return target
+        full = os.path.join(self.repo_root, rel)
+        if not os.path.exists(full):
+            self.missing.add(rel)
+        quoted = urllib.parse.quote(rel)
+        if is_image:
+            return f"/__raw/{quoted}{frag}"
+        if rel.lower().endswith(".md"):
+            return f"/{quoted}{frag}"
+        kind = "tree" if os.path.isdir(full) else "blob"
+        return f"https://github.com/{self.slug}/{kind}/{self.ref}/{quoted}{frag}"
+
+
+HEADING = re.compile(r"<h([1-6])((?: [^>]*)?)>(.*?)</h\1>", re.DOTALL)
+
+
+def slugify(text, seen):
+    slug = re.sub(r"[^\w\- ]", "", html_mod.unescape(re.sub(r"<[^>]+>", "", text)).lower(), flags=re.UNICODE)
+    slug = slug.strip().replace(" ", "-")
+    seen[slug] = seen.get(slug, -1) + 1
+    return f"{slug}-{seen[slug]}" if seen[slug] else slug
+
+
+def add_heading_ids(body):
+    """The /markdown endpoint drops the heading anchors that github.com emits."""
+    seen = {}
+
+    def one(m):
+        level, attrs, inner = m.groups()
+        return f'<h{level} id="{slugify(inner, seen)}"{attrs}>{inner}</h{level}>'
+
+    return HEADING.sub(one, body)
+
+
+def render(text, slug, token):
+    body = json.dumps({"text": text, "mode": "gfm", "context": slug}).encode()
+    req = urllib.request.Request(
+        API_URL, data=body, headers={"Content-Type": "application/json; charset=UTF-8"}
+    )
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req) as res:
+        out = res.read().decode("utf-8")
+    return add_heading_ids(out.replace('id="user-content-', 'id="'))
+
+
+DIMMED = """  :root, .markdown-body {
+    /* github.com dark dimmed: the surface issue bodies are rendered on */
+    --fgColor-accent: #478be6;
+    --bgColor-attention-muted: #ae7c1426;
+    --bgColor-default: #212830;
+    --bgColor-muted: #262c36;
+    --bgColor-neutral-muted: #656c7633;
+    --borderColor-accent-emphasis: #316dca;
+    --borderColor-attention-emphasis: #966600;
+    --borderColor-danger-emphasis: #c93c37;
+    --borderColor-default: #3d444d;
+    --borderColor-done-emphasis: #8256d0;
+    --borderColor-success-emphasis: #347d39;
+    --color-prettylights-syntax-brackethighlighter-angle: var(--prettylights-syntax-bracketHighlighterAngle);
+    --color-prettylights-syntax-brackethighlighter-unmatched: var(--prettylights-syntax-bracketHighlighterUnmatched);
+    --color-prettylights-syntax-carriage-return-bg: var(--prettylights-syntax-carriageReturn-bg);
+    --color-prettylights-syntax-carriage-return-text: var(--prettylights-syntax-carriageReturn-text);
+    --color-prettylights-syntax-comment: var(--prettylights-syntax-comment);
+    --color-prettylights-syntax-constant: var(--prettylights-syntax-constant);
+    --color-prettylights-syntax-constant-other-reference-link: var(--prettylights-syntax-constantOtherReferenceLink);
+    --color-prettylights-syntax-entity: var(--prettylights-syntax-entity);
+    --color-prettylights-syntax-entity-tag: var(--prettylights-syntax-entityTag);
+    --color-prettylights-syntax-keyword: var(--prettylights-syntax-keyword);
+    --color-prettylights-syntax-markup-bold: var(--prettylights-syntax-markup-bold);
+    --color-prettylights-syntax-markup-changed-bg: var(--prettylights-syntax-markup-changed-bg);
+    --color-prettylights-syntax-markup-changed-text: var(--prettylights-syntax-markup-changed-text);
+    --color-prettylights-syntax-markup-deleted-bg: var(--prettylights-syntax-markup-deleted-bg);
+    --color-prettylights-syntax-markup-deleted-text: var(--prettylights-syntax-markup-deleted-text);
+    --color-prettylights-syntax-markup-heading: var(--prettylights-syntax-markup-heading);
+    --color-prettylights-syntax-markup-ignored-bg: var(--prettylights-syntax-markup-ignored-bg);
+    --color-prettylights-syntax-markup-ignored-text: var(--prettylights-syntax-markup-ignored-text);
+    --color-prettylights-syntax-markup-inserted-bg: var(--prettylights-syntax-markup-inserted-bg);
+    --color-prettylights-syntax-markup-inserted-text: var(--prettylights-syntax-markup-inserted-text);
+    --color-prettylights-syntax-markup-italic: var(--prettylights-syntax-markup-italic);
+    --color-prettylights-syntax-markup-list: var(--prettylights-syntax-markup-list);
+    --color-prettylights-syntax-meta-diff-range: var(--prettylights-syntax-metaDiffRange);
+    --color-prettylights-syntax-storage-modifier-import: var(--prettylights-syntax-storageModifierImport);
+    --color-prettylights-syntax-string: var(--prettylights-syntax-string);
+    --color-prettylights-syntax-string-regexp: var(--prettylights-syntax-stringRegexp);
+    --color-prettylights-syntax-sublimelinter-gutter-mark: var(--prettylights-syntax-sublimeLinterGutterMark);
+    --color-prettylights-syntax-variable: var(--prettylights-syntax-variable);
+    --fgColor-attention: #c69026;
+    --fgColor-danger: #e5534b;
+    --fgColor-default: #d1d7e0;
+    --fgColor-done: #986ee2;
+    --fgColor-muted: #9198a1;
+    --fgColor-success: #57ab5a;
+    --borderColor-muted: #3d444db3;
+    --color-prettylights-syntax-invalid-illegal-bg: var(--prettylights-syntax-invalidIllegal-bg);
+    --color-prettylights-syntax-invalid-illegal-text: var(--prettylights-syntax-invalidIllegal-text);
+    --focus-outlineColor: var(--focus-outline-color);
+    --borderColor-neutral-muted: #3d444db3;
+  }"""
+
+PAGE = """<!doctype html>
+<meta charset="utf-8">
+<title>{title}</title>
+<link rel="stylesheet" href="{css}">
+<link rel="stylesheet" href="{hl}/styles/github.min.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="{hl}/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+<style>
+  :root {{ color-scheme: light dark; }}
+  @media (prefers-color-scheme: dark) {{
+{dimmed}
+  }}
+  body {{ margin: 0; background: var(--bgColor-default, #ffffff); color: var(--fgColor-default, #1f2328); }}
+  .markdown-body {{ box-sizing: border-box; max-width: 1012px; margin: 0 auto; padding: 32px 24px 96px; background: transparent; }}
+  markdown-accessiblity-table {{ display: block; overflow-x: auto; }}
+  .markdown-body pre code.hljs {{ background: transparent; padding: 0; }}
+  math-renderer.js-display-math {{ overflow-x: auto; overflow-y: hidden; }}
+  .frontmatter {{ max-width: 1012px; margin: 0 auto; padding: 16px 24px 0; opacity: .6; font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; }}
+  .err {{ color: #cf222e; }}
+</style>
+{frontmatter}
+<article class="markdown-body">{body}</article>
+<script src="{hl}/highlight.min.js"></script>
+<script>
+  document.querySelectorAll('pre code[class*="language-"]').forEach(e => hljs.highlightElement(e));
+  if (document.querySelector("math-renderer")) {{
+    // github.com renders <math-renderer> with MathJax; the $ delimiters are still inside the element
+    window.MathJax = {{
+      tex: {{ inlineMath: [["$", "$"]], displayMath: [["$$", "$$"]] }},
+      startup: {{ elements: ["math-renderer"] }},
+    }};
+    const s = document.createElement("script");
+    s.src = "{mathjax}";
+    s.async = true;
+    document.head.appendChild(s);
+  }}
+  let stamp = "{mtime}";
+  setInterval(async () => {{
+    try {{
+      const r = await fetch("/__mtime?p=" + encodeURIComponent("{path}"));
+      const t = await r.text();
+      if (t !== stamp) location.reload();
+    }} catch (e) {{}}
+  }}, 1000);
+</script>
+"""
+
+
+def build_handler(opts):
+    cache = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            url = urllib.parse.urlparse(self.path)
+            path = urllib.parse.unquote(url.path).lstrip("/")
+            try:
+                if url.path == "/":
+                    return self.redirect("/" + urllib.parse.quote(opts.start))
+                if url.path == "/__mtime":
+                    q = urllib.parse.parse_qs(url.query).get("p", [""])[0]
+                    return self.send_body("text/plain", str(self.mtime(q)).encode())
+                if path.startswith("__raw/"):
+                    return self.raw(path[len("__raw/"):])
+                if path.lower().endswith(".md"):
+                    return self.markdown(path)
+                self.send_error(404, "only .md paths are rendered")
+            except BrokenPipeError:
+                pass
+            except Exception as e:
+                self.send_error(500, str(e))
+
+        def mtime(self, rel):
+            full = self.safe_path(rel)
+            return int(os.path.getmtime(full)) if full and os.path.isfile(full) else 0
+
+        def safe_path(self, rel):
+            full = os.path.realpath(os.path.join(opts.repo_root, rel))
+            root = os.path.realpath(opts.repo_root)
+            return full if full == root or full.startswith(root + os.sep) else None
+
+        def redirect(self, to):
+            self.send_response(302)
+            self.send_header("Location", to)
+            self.end_headers()
+
+        def send_body(self, ctype, data, code=200):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def raw(self, rel):
+            full = self.safe_path(rel)
+            if not full or not os.path.isfile(full):
+                return self.send_error(404, rel)
+            ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+            with open(full, "rb") as f:
+                self.send_body(ctype, f.read())
+
+        def markdown(self, rel):
+            full = self.safe_path(rel)
+            if not full or not os.path.isfile(full):
+                return self.send_error(404, rel)
+            stamp = int(os.path.getmtime(full))
+            if cache.get(rel, (None,))[0] != stamp:
+                cache[rel] = (stamp, self.build(rel, full, stamp))
+            self.send_body("text/html; charset=utf-8", cache[rel][1])
+
+        def build(self, rel, full, stamp):
+            with open(full, encoding="utf-8") as f:
+                text = f.read()
+            front = ""
+            m = FRONTMATTER.match(text)
+            if m:
+                front = '<div class="frontmatter">' + escape(m.group(1)) + "</div>"
+                text = text[m.end():]
+            rewriter = Rewriter(opts.repo_root, opts.slug, opts.ref)
+            text = rewriter.rewrite(text, posixpath.dirname(rel))
+            for miss in sorted(rewriter.missing):
+                print(f"  warning: {rel} links to a path not in the worktree: {miss}", file=sys.stderr, flush=True)
+            try:
+                body = render(text, opts.slug, opts.token)
+            except urllib.error.HTTPError as e:
+                body = f'<p class="err">GitHub API {e.code}: {escape(e.read().decode("utf-8", "replace"))}</p>'
+            return PAGE.format(
+                title=posixpath.basename(rel), css=CSS_URL, hl=HL_URL, mathjax=MATHJAX_URL, dimmed=DIMMED,
+                frontmatter=front, body=body, mtime=stamp, path=rel,
+            ).encode("utf-8")
+
+    return Handler
+
+
+def escape(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("file", nargs="?", default="README.md", help="markdown file to open (default: README.md)")
+    p.add_argument("--port", type=int, default=6419)
+    p.add_argument("--ref", default="HEAD", help="git ref the code links point at (default: HEAD)")
+    p.add_argument("--context", help="owner/repo for #NNN links (default: from origin)")
+    p.add_argument("-b", "--browser", action="store_true", help="open the page in a browser")
+    opts = p.parse_args()
+
+    start = os.path.abspath(opts.file)
+    if not os.path.isfile(start):
+        sys.exit(f"no such file: {opts.file}")
+    cwd = os.path.dirname(start)
+    opts.repo_root = git(["rev-parse", "--show-toplevel"], cwd)
+    opts.slug = opts.context or repo_slug(cwd)
+    opts.start = os.path.relpath(start, opts.repo_root).replace(os.sep, "/")
+    requested_ref = opts.ref
+    try:
+        opts.ref = git(["rev-parse", requested_ref], cwd)
+    except subprocess.CalledProcessError:
+        sys.exit(f"cannot resolve ref: {requested_ref}")
+    opts.token = gh_token()
+
+    url = f"http://localhost:{opts.port}/{urllib.parse.quote(opts.start)}"
+    print(f"repo    {opts.slug}", flush=True)
+    print(f"ref     {requested_ref} -> {opts.ref[:12]}", flush=True)
+    print(f"auth    {'gh token' if opts.token else 'none (#NNN will not link in a private repo)'}", flush=True)
+    print(f"serving {url}", flush=True)
+    if opts.browser:
+        threading.Thread(target=lambda: subprocess.run(["xdg-open", url]), daemon=True).start()
+    try:
+        ThreadingHTTPServer(("localhost", opts.port), build_handler(opts)).serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
