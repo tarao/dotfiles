@@ -26,6 +26,13 @@ if $TERM == 'xterm-256color' || $TERM == 'tmux-256color'
     colorscheme railscasts
 endif
 
+if &term =~# '^\%(screen\|tmux\)'
+    let &t_BE = "\e[?2004h"
+    let &t_BD = "\e[?2004l"
+    exec "set t_PS=\e[200~"
+    exec "set t_PE=\e[201~"
+endif
+
 noremap ; :
 noremap j gj
 noremap k gk
