@@ -6,6 +6,7 @@
 - #NNN: autolinked via the repo context (needs a token for private repos)
 - relative links to code: rewritten to https://github.com/<slug>/blob/<ref>/<path>
 - relative links to .md: kept local so you can navigate inside the preview
+- /: lists the .md files under the current directory (or the directory given)
 """
 
 import argparse
@@ -251,6 +252,120 @@ PAGE = """<!doctype html>
 """
 
 
+INDEX = """<!doctype html>
+<meta charset="utf-8">
+<title>{title}</title>
+<link rel="stylesheet" href="{css}">
+<style>
+  :root {{ color-scheme: light dark; }}
+  @media (prefers-color-scheme: dark) {{
+{dimmed}
+  }}
+  body {{ margin: 0; background: var(--bgColor-default, #ffffff); color: var(--fgColor-default, #1f2328); }}
+  .markdown-body {{ box-sizing: border-box; max-width: 1012px; margin: 0 auto; padding: 32px 24px 96px; background: transparent; }}
+  #q {{ box-sizing: border-box; width: 100%; padding: 6px 10px; font: inherit; color: inherit; background: var(--bgColor-muted, #f6f8fa);
+        border: 1px solid var(--borderColor-default, #d1d9e0); border-radius: 6px; }}
+  ul.files {{ list-style: none; padding-left: 0; }}
+  ul.files li {{ margin: 0; padding: 2px 0; }}
+  ul.files li.sel a {{ text-decoration: underline; }}
+  .dir {{ color: var(--fgColor-muted, #59636e); }}
+  ul.files mark {{ background: none; color: var(--fgColor-accent, #0969da); font-weight: 600; }}
+</style>
+<article class="markdown-body">
+<h2>{heading}</h2>
+<input id="q" type="search" placeholder="filter ({count} files)" autofocus>
+<ul class="files">
+{items}
+</ul>
+</article>
+<script>
+  const q = document.getElementById("q");
+  const list = document.querySelector("ul.files");
+  const items = [...list.children].map((li, i) => {{
+    const path = li.dataset.path;
+    return {{ li, i, path, lower: path.toLowerCase(), a: li.querySelector("a"), base: path.lastIndexOf("/") + 1 }};
+  }});
+  const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  // fzf-like: each word must appear as a subsequence; contiguous runs, word boundaries
+  // and hits in the file name score higher
+  function score(it, pos) {{
+    let s = 0;
+    pos.forEach((p, k) => {{
+      s += 1;
+      if (k > 0 && pos[k - 1] === p - 1) s += 4;
+      if (p === 0 || "/._- ".includes(it.lower[p - 1])) s += 3;
+      if (p >= it.base) s += 1;
+    }});
+    return s;
+  }}
+  function matchWord(it, w) {{
+    let best = null;
+    for (let start = it.lower.indexOf(w[0]); start >= 0; start = it.lower.indexOf(w[0], start + 1)) {{
+      const pos = [start];
+      for (let j = start + 1, k = 1; k < w.length && j < it.lower.length; j++) if (it.lower[j] === w[k]) {{ pos.push(j); k++; }}
+      if (pos.length < w.length) break;
+      const s = score(it, pos);
+      if (!best || s > best.s) best = {{ s, pos }};
+    }}
+    return best;
+  }}
+  function label(it, hit) {{
+    const part = (from, to) => {{
+      let out = "";
+      for (let j = from; j < to; j++) out += hit.has(j) ? "<mark>" + esc(it.path[j]) + "</mark>" : esc(it.path[j]);
+      return out;
+    }};
+    const name = part(it.base, it.path.length);
+    return it.base ? '<span class="dir">' + part(0, it.base) + "</span>" + name : name;
+  }}
+
+  let sel = 0;
+  function visible() {{ return items.filter(it => !it.li.hidden); }}
+  function mark() {{
+    const v = visible();
+    sel = Math.max(0, Math.min(sel, v.length - 1));
+    items.forEach(it => it.li.classList.remove("sel"));
+    if (v[sel]) {{ v[sel].li.classList.add("sel"); v[sel].li.scrollIntoView({{ block: "nearest" }}); }}
+  }}
+  q.addEventListener("input", () => {{
+    const words = q.value.toLowerCase().split(" ").filter(Boolean);
+    items.forEach(it => {{
+      it.score = 0;
+      const hit = new Set();
+      for (const w of words) {{
+        const m = matchWord(it, w);
+        if (!m) {{ it.score = -1; break; }}
+        it.score += m.s;
+        m.pos.forEach(p => hit.add(p));
+      }}
+      it.li.hidden = it.score < 0;
+      it.a.innerHTML = label(it, hit);
+    }});
+    items.sort((x, y) => (y.score - x.score) || (x.i - y.i)).forEach(it => list.appendChild(it.li));
+    sel = 0;
+    mark();
+  }});
+  q.addEventListener("keydown", e => {{
+    if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) {{ sel++; mark(); e.preventDefault(); }}
+    else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) {{ sel--; mark(); e.preventDefault(); }}
+    else if (e.key === "Enter") {{ const v = visible()[sel]; if (v) location.href = v.a.href; }}
+  }});
+  mark();
+</script>
+"""
+
+
+def list_markdown(repo_root, rel_dir):
+    """Markdown files under rel_dir (repo-relative), tracked or untracked but not ignored."""
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", rel_dir or "."],
+        cwd=repo_root, check=True, capture_output=True, text=True,
+    ).stdout
+    files = {f for f in out.split("\0") if f.lower().endswith(".md")}
+    return sorted((f for f in files if os.path.isfile(os.path.join(repo_root, f))), key=lambda f: (f.count("/"), f))
+
+
 def build_handler(opts):
     cache = {}
 
@@ -263,7 +378,7 @@ def build_handler(opts):
             path = urllib.parse.unquote(url.path).lstrip("/")
             try:
                 if url.path == "/":
-                    return self.redirect("/" + urllib.parse.quote(opts.start))
+                    return self.index(opts.list_dir)
                 if url.path == "/__mtime":
                     q = urllib.parse.parse_qs(url.query).get("p", [""])[0]
                     return self.send_body("text/plain", str(self.mtime(q)).encode())
@@ -271,6 +386,9 @@ def build_handler(opts):
                     return self.raw(path[len("__raw/"):])
                 if path.lower().endswith(".md"):
                     return self.markdown(path)
+                full = self.safe_path(path)
+                if full and os.path.isdir(full):
+                    return self.index(path.strip("/"))
                 self.send_error(404, "only .md paths are rendered")
             except BrokenPipeError:
                 pass
@@ -297,6 +415,21 @@ def build_handler(opts):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def index(self, rel_dir):
+            files = list_markdown(opts.repo_root, rel_dir)
+            prefix = rel_dir + "/" if rel_dir else ""
+            items = []
+            for f in files:
+                shown = f[len(prefix):] if f.startswith(prefix) else f
+                d, _, name = shown.rpartition("/")
+                label = (f'<span class="dir">{escape(d)}/</span>' if d else "") + escape(name)
+                items.append(f'<li data-path="{escape(shown)}"><a href="/{urllib.parse.quote(f)}">{label}</a></li>')
+            heading = escape(posixpath.join(opts.slug, rel_dir) if rel_dir else opts.slug)
+            page = INDEX.format(
+                title=heading, heading=heading, css=CSS_URL, dimmed=DIMMED, count=len(files), items="\n".join(items),
+            )
+            self.send_body("text/html; charset=utf-8", page.encode("utf-8"))
 
         def raw(self, rel):
             full = self.safe_path(rel)
@@ -345,7 +478,10 @@ def escape(s):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("file", nargs="?", default="README.md", help="markdown file to open (default: README.md)")
+    p.add_argument(
+        "file", nargs="?", default="README.md",
+        help="markdown file to open, or a directory to list (default: README.md)",
+    )
     p.add_argument("--port", type=int, default=6419)
     p.add_argument("--ref", default="HEAD", help="git ref the code links point at (default: HEAD)")
     p.add_argument("--context", help="owner/repo for #NNN links (default: from origin)")
@@ -353,12 +489,27 @@ def main():
     opts = p.parse_args()
 
     start = os.path.abspath(opts.file)
-    if not os.path.isfile(start):
+    if os.path.isdir(start):
+        cwd = start
+    elif os.path.isfile(start):
+        cwd = os.path.dirname(start)
+    else:
         sys.exit(f"no such file: {opts.file}")
-    cwd = os.path.dirname(start)
     opts.repo_root = git(["rev-parse", "--show-toplevel"], cwd)
     opts.slug = opts.context or repo_slug(cwd)
-    opts.start = os.path.relpath(start, opts.repo_root).replace(os.sep, "/")
+
+    def repo_rel(path):
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(opts.repo_root)).replace(os.sep, "/")
+        return None if rel == ".." or rel.startswith("../") else ("" if rel == "." else rel)
+
+    if os.path.isdir(start):
+        opts.list_dir = repo_rel(start)
+        page = ""
+    else:
+        # / lists the directory md-preview was run in, if it is inside the same repo
+        list_dir = repo_rel(os.getcwd())
+        opts.list_dir = list_dir if list_dir is not None else repo_rel(cwd)
+        page = repo_rel(start)
     requested_ref = opts.ref
     try:
         opts.ref = git(["rev-parse", requested_ref], cwd)
@@ -366,7 +517,7 @@ def main():
         sys.exit(f"cannot resolve ref: {requested_ref}")
     opts.token = gh_token()
 
-    url = f"http://localhost:{opts.port}/{urllib.parse.quote(opts.start)}"
+    url = f"http://localhost:{opts.port}/{urllib.parse.quote(page)}"
     print(f"repo    {opts.slug}", flush=True)
     print(f"ref     {requested_ref} -> {opts.ref[:12]}", flush=True)
     print(f"auth    {'gh token' if opts.token else 'none (#NNN will not link in a private repo)'}", flush=True)
