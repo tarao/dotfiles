@@ -3,6 +3,7 @@
 
 - GFM: rendered by GitHub's own /markdown API (mode=gfm)
 - math: the API emits <math-renderer> like github.com does; MathJax typesets it client-side
+- mermaid: the API emits a placeholder for github.com's viewscreen iframe; mermaid.js renders it instead
 - #NNN: autolinked via the repo context (needs a token for private repos)
 - relative links to code: rewritten to https://github.com/<slug>/blob/<ref>/<path>
 - relative links to .md: kept local so you can navigate inside the preview
@@ -28,6 +29,7 @@ API_URL = "https://api.github.com/markdown"
 CSS_URL = "https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown.css"
 HL_URL = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0"
 MATHJAX_URL = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js"
+MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs"
 
 INLINE_LINK = re.compile(r"(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*<?([^)<>\s]+)>?((?:\s+[\"'(][^)]*)?)\)")
 REF_DEF = re.compile(r"^(\s{0,3}\[[^\]]+\]:\s*)<?([^\s<>]+)>?(.*)$", re.MULTILINE)
@@ -239,6 +241,22 @@ PAGE = """<!doctype html>
     s.src = "{mathjax}";
     s.async = true;
     document.head.appendChild(s);
+  }}
+  const diagrams = document.querySelectorAll('section.render-needs-enrichment[data-type="mermaid"]');
+  if (diagrams.length) {{
+    // github.com swaps these for a viewscreen iframe; render them with mermaid.js instead
+    const nodes = [...diagrams].map(sec => {{
+      const pre = document.createElement("pre");
+      pre.className = "mermaid";
+      pre.textContent = sec.querySelector(".js-render-enrichment-target").dataset.plain;
+      sec.replaceWith(pre);
+      return pre;
+    }});
+    import("{mermaid}").then(({{ default: mermaid }}) => {{
+      const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+      mermaid.initialize({{ startOnLoad: false, theme: dark ? "dark" : "default" }});
+      mermaid.run({{ nodes }});
+    }});
   }}
   let stamp = "{mtime}";
   setInterval(async () => {{
@@ -465,7 +483,7 @@ def build_handler(opts):
             except urllib.error.HTTPError as e:
                 body = f'<p class="err">GitHub API {e.code}: {escape(e.read().decode("utf-8", "replace"))}</p>'
             return PAGE.format(
-                title=posixpath.basename(rel), css=CSS_URL, hl=HL_URL, mathjax=MATHJAX_URL, dimmed=DIMMED,
+                title=posixpath.basename(rel), css=CSS_URL, hl=HL_URL, mathjax=MATHJAX_URL, mermaid=MERMAID_URL, dimmed=DIMMED,
                 frontmatter=front, body=body, mtime=stamp, path=rel,
             ).encode("utf-8")
 
