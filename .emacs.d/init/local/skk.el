@@ -209,6 +209,6 @@
   (setq skk-rom-kana-rule-list my-skk-rom-kana-rule-list-Ja)
   (skk-reconstruct-rule-tree))
 
-(skk-use-en-signs)
+(skk-use-ja-signs)
 (make-variable-buffer-local 'skk-rule-tree)
 (make-variable-buffer-local 'skk-rom-kana-rule-list)
