@@ -38,6 +38,7 @@ function _set_path_env() {
         "$GOPATH/bin"          # golang
         ~/.cargo/bin           # rust
         ~/.volta/bin           # node
+        ~/.elan/bin            # lean
         $path
     )
     [ "`id -u`" -eq 0 ] && path=($su_path $path)
